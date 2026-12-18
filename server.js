@@ -26,6 +26,15 @@ app.use("/api", (req, res, next) => {
   next();
 });
 
+app.get("/api/status", (req, res) => {
+  const mem = process.memoryUsage();
+  res.json({
+    ready: Boolean(client?.user),
+    uptime: Math.floor(process.uptime()),
+    ram: Math.round(mem.rss / 1024 / 1024)
+  });
+});
+
 async function getGuild() {
   return client.guilds.fetch(process.env.GUILD_ID);
 }
