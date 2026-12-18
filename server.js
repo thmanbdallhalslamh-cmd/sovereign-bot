@@ -10,7 +10,6 @@ app.use(express.json());
 
 const startedAt = Date.now();
 
-// تخزين بسيط في الذاكرة للوحة (يُعاد تهيئته عند إعادة تشغيل Render)
 const state = {
   notes: {},
   tickets: [],
@@ -109,9 +108,28 @@ app.use("/api", (req, res, next) => {
   next();
 });
 
+let membersCache = { expiresAt: 0, map: null };
+
 async function getGuild() {
   if (!process.env.GUILD_ID) throw new Error("GUILD_ID غير مضبوط في Render");
   return client.guilds.fetch(process.env.GUILD_ID);
+}
+
+async function getMembersCached(guild) {
+  const now = Date.now();
+  if (membersCache.map && now < membersCache.expiresAt) {
+    return membersCache.map;
+  }
+  try {
+    const fetched = await guild.members.fetch();
+    membersCache = { map: fetched, expiresAt: now + 60_000 };
+    return fetched;
+  } catch (err) {
+    if (guild.members.cache.size > 0) {
+      return guild.members.cache;
+    }
+    throw err;
+  }
 }
 
 app.get("/api/me", (req, res) => {
@@ -125,7 +143,7 @@ app.get("/api/me", (req, res) => {
 app.get("/api/directory", async (req, res) => {
   try {
     const guild = await getGuild();
-    const membersMap = await guild.members.fetch();
+    const membersMap = await getMembersCached(guild);
     const roles = guild.roles.cache
       .filter((r) => !r.managed && r.name !== "@everyone")
       .map((r) => ({ id: r.id, name: r.name }));
@@ -164,7 +182,7 @@ app.get("/api/directory", async (req, res) => {
 app.get("/api/overview", async (req, res) => {
   try {
     const guild = await getGuild();
-    const membersMap = await guild.members.fetch();
+    const membersMap = await getMembersCached(guild);
     let bansCount = 0;
     try { bansCount = (await guild.bans.fetch()).size; } catch {}
 
@@ -280,6 +298,7 @@ app.post("/api/members/:id/role", requirePerm("roles"), async (req, res) => {
     const m = await guild.members.fetch(req.params.id);
     if (req.body.action === "remove") await m.roles.remove(req.body.roleId);
     else await m.roles.add(req.body.roleId);
+    membersCache.expiresAt = 0;
     addPanelLog(req.auth.actor, "ROLE", req.body.action || "add", `${m.id} -> ${req.body.roleId}`);
     res.json({ ok: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -291,6 +310,7 @@ app.post("/api/members/:id/timeout", requirePerm("timeout"), async (req, res) =>
     const m = await guild.members.fetch(req.params.id);
     const mins = Number(req.body.minutes || 0);
     await m.timeout(mins > 0 ? mins * 60000 : null, req.body.reason || "من Sovereign Panel");
+    membersCache.expiresAt = 0;
     addPanelLog(req.auth.actor, "TIMEOUT", `${mins}m`, m.id);
     res.json({ ok: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -310,6 +330,7 @@ app.post("/api/members/:id/ban", requirePerm("ban"), async (req, res) => {
   try {
     const guild = await getGuild();
     await guild.members.ban(req.params.id, { reason: req.body.reason || "حظر من Sovereign Panel" });
+    membersCache.expiresAt = 0;
     addPanelLog(req.auth.actor, "BAN", "حظر", req.params.id);
     res.json({ ok: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -336,6 +357,7 @@ app.post("/api/members/bulk", async (req, res) => {
       if (action === "timeout" && req.auth.perms.includes("timeout")) await m.timeout(10 * 60000, "Bulk");
       if (action === "clear_timeout" && req.auth.perms.includes("timeout")) await m.timeout(null, "Bulk clear");
     }
+    membersCache.expiresAt = 0;
     addPanelLog(req.auth.actor, "BULK", action, `${ids.length} عضو`);
     res.json({ ok: true });
   } catch (e) { res.status(500).json({ error: e.message }); }
