@@ -49,6 +49,20 @@ function loadPersisted() {
         items: Array.isArray(raw.suggestions?.items) ? raw.suggestions.items : [],
         ...(raw.suggestions || {})
       },
+      streams: {
+        enabled: true,
+        channelId: "",
+        defaultRoleMention: "",
+        items: Array.isArray(raw.streams?.items) ? raw.streams.items : [],
+        ...(raw.streams || {})
+      },
+      applications: {
+        enabled: true,
+        channelId: "",
+        staffRoleId: "",
+        items: Array.isArray(raw.applications?.items) ? raw.applications.items : [],
+        ...(raw.applications || {})
+      },
       scheduled: Array.isArray(raw.scheduled) ? raw.scheduled : []
     };
   } catch {
@@ -63,6 +77,18 @@ function loadPersisted() {
       suggestions: {
         enabled: true,
         channelId: "",
+        items: []
+      },
+      streams: {
+        enabled: true,
+        channelId: "",
+        defaultRoleMention: "",
+        items: []
+      },
+      applications: {
+        enabled: true,
+        channelId: "",
+        staffRoleId: "",
         items: []
       },
       scheduled: []
@@ -105,7 +131,9 @@ const ALL_PERMS = [
   "events",
   "staff_manage",
   "welcome",
-  "suggestions"
+  "suggestions",
+  "streams",
+  "applications"
 ];
 
 const client = new Client({
@@ -405,7 +433,8 @@ app.get("/api/overview", async (req, res) => {
       joins24h,
       leaves24h,
       openTickets: state.tickets.filter((t) => t.status !== "CLOSED").length,
-      suggestionsCount: persisted.suggestions.items.length
+      suggestionsCount: persisted.suggestions.items.length,
+      pendingApplications: persisted.applications.items.filter((a) => a.status === "PENDING").length
     });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -463,6 +492,7 @@ app.get("/api/logs", requirePerm("logs"), (req, res) => {
   });
 });
 
+/* ==================== الترحيب ==================== */
 app.get("/api/welcome", requirePerm("welcome"), (req, res) => {
   res.json({ welcome: persisted.welcome });
 });
@@ -510,6 +540,7 @@ app.post("/api/welcome/test", requirePerm("welcome"), async (req, res) => {
   }
 });
 
+/* ==================== الاقتراحات ==================== */
 app.get("/api/suggestions", requirePerm("suggestions"), (req, res) => {
   res.json({
     config: {
@@ -623,6 +654,227 @@ app.post("/api/suggestions/:id/status", requirePerm("suggestions"), async (req, 
   res.json({ ok: true, item });
 });
 
+/* ==================== البثوث / الإشعارات الحية ==================== */
+app.get("/api/streams", requirePerm("streams"), (req, res) => {
+  res.json({
+    config: {
+      enabled: persisted.streams.enabled,
+      channelId: persisted.streams.channelId,
+      defaultRoleMention: persisted.streams.defaultRoleMention || ""
+    },
+    items: persisted.streams.items || []
+  });
+});
+
+app.post("/api/streams/config", requirePerm("streams"), (req, res) => {
+  persisted.streams.enabled =
+    req.body.enabled !== undefined ? Boolean(req.body.enabled) : persisted.streams.enabled;
+  if (req.body.channelId !== undefined) persisted.streams.channelId = req.body.channelId;
+  if (req.body.defaultRoleMention !== undefined) {
+    persisted.streams.defaultRoleMention = req.body.defaultRoleMention;
+  }
+  savePersisted(persisted);
+  addPanelLog(req.auth.actor, "STREAMS", "تحديث إعدادات البثوث", persisted.streams.channelId || "-");
+  res.json({ ok: true, config: persisted.streams });
+});
+
+app.post("/api/streams/notify", requirePerm("streams"), async (req, res) => {
+  try {
+    const { streamer, title, url, game, platform, channelId, mentionRoleId } = req.body;
+    const targetChannel = channelId || persisted.streams.channelId;
+    if (!targetChannel) return res.status(400).json({ error: "حدد قناة البثوث أولاً" });
+
+    const guild = await getGuild();
+    const ch = await guild.channels.fetch(targetChannel);
+
+    const roleId = mentionRoleId || persisted.streams.defaultRoleMention;
+    const content = roleId ? `<@&${roleId}>` : undefined;
+
+    const item = {
+      id: `ST-${persisted.streams.items.length + 1}`,
+      streamer: streamer || req.auth.actor,
+      title: title || "بث مباشر الآن",
+      url: url || "",
+      game: game || "GTA V / RP",
+      platform: platform || "Twitch / Kick",
+      channelId: targetChannel,
+      createdAt: new Date().toISOString()
+    };
+
+    await ch.send({
+      content,
+      embeds: [
+        {
+          title: `🔴 بث مباشر: ${item.title}`,
+          description: item.url ? `[اضغط هنا لمشاهدة البث](${item.url})` : "البث شغال الآن",
+          color: 0x9146ff,
+          fields: [
+            { name: "المذيع", value: item.streamer, inline: true },
+            { name: "المنصة", value: item.platform, inline: true },
+            { name: "المحتوى", value: item.game, inline: true }
+          ],
+          timestamp: item.createdAt
+        }
+      ]
+    });
+
+    persisted.streams.items.unshift(item);
+    persisted.streams.items = persisted.streams.items.slice(0, 100);
+    savePersisted(persisted);
+    addPanelLog(req.auth.actor, "STREAM", "إشعار بث", item.streamer);
+    res.json({ ok: true, item });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+/* ==================== التقديم على الإدارة ==================== */
+app.get("/api/applications", requirePerm("applications"), (req, res) => {
+  res.json({
+    config: {
+      enabled: persisted.applications.enabled,
+      channelId: persisted.applications.channelId,
+      staffRoleId: persisted.applications.staffRoleId || ""
+    },
+    items: persisted.applications.items || []
+  });
+});
+
+app.post("/api/applications/config", requirePerm("applications"), (req, res) => {
+  persisted.applications.enabled =
+    req.body.enabled !== undefined
+      ? Boolean(req.body.enabled)
+      : persisted.applications.enabled;
+  if (req.body.channelId !== undefined) {
+    persisted.applications.channelId = req.body.channelId;
+  }
+  if (req.body.staffRoleId !== undefined) {
+    persisted.applications.staffRoleId = req.body.staffRoleId;
+  }
+  savePersisted(persisted);
+  addPanelLog(
+    req.auth.actor,
+    "APPLICATIONS",
+    "تحديث إعدادات التقديم",
+    persisted.applications.channelId || "-"
+  );
+  res.json({ ok: true, config: persisted.applications });
+});
+
+app.post("/api/applications", async (req, res) => {
+  try {
+    if (!persisted.applications.enabled) {
+      return res.status(403).json({ error: "التقديم على الإدارة مغلق حالياً" });
+    }
+    const { applicantName, discordId, age, experience, reason, channelId } = req.body;
+    const targetChannel = channelId || persisted.applications.channelId;
+
+    const item = {
+      id: `A-${persisted.applications.items.length + 1}`,
+      applicantName: applicantName || req.auth.actor,
+      discordId: discordId || "",
+      age: age || "-",
+      experience: experience || "-",
+      reason: reason || "-",
+      status: "PENDING",
+      note: "",
+      channelId: targetChannel || null,
+      messageId: null,
+      createdAt: new Date().toISOString()
+    };
+
+    if (targetChannel) {
+      const guild = await getGuild();
+      const ch = await guild.channels.fetch(targetChannel);
+      const msg = await ch.send({
+        embeds: [
+          {
+            title: `تقديم إداري — ${item.id}`,
+            description: `**السبب:** ${item.reason}`,
+            color: 0xd9a75a,
+            fields: [
+              { name: "المتقدم", value: item.applicantName, inline: true },
+              { name: "Discord ID", value: item.discordId || "-", inline: true },
+              { name: "العمر", value: String(item.age), inline: true },
+              { name: "الخبرة", value: item.experience, inline: false },
+              { name: "الحالة", value: "قيد المراجعة", inline: true }
+            ],
+            timestamp: item.createdAt
+          }
+        ]
+      });
+      await msg.react("✅").catch(() => {});
+      await msg.react("❌").catch(() => {});
+      item.messageId = msg.id;
+    }
+
+    persisted.applications.items.unshift(item);
+    savePersisted(persisted);
+    addPanelLog(req.auth.actor, "APPLICATION", "تقديم جديد", item.id);
+    res.json({ ok: true, item });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post("/api/applications/:id/decision", requirePerm("applications"), async (req, res) => {
+  try {
+    const item = persisted.applications.items.find((x) => x.id === req.params.id);
+    if (!item) return res.status(404).json({ error: "الطلب غير موجود" });
+
+    const decision = req.body.decision === "APPROVED" ? "APPROVED" : "REJECTED";
+    const roleId = req.body.roleId || persisted.applications.staffRoleId;
+    item.status = decision;
+    item.note = req.body.note || "";
+
+    const guild = await getGuild();
+
+    if (decision === "APPROVED" && item.discordId && roleId) {
+      try {
+        const member = await guild.members.fetch(item.discordId);
+        await member.roles.add(roleId);
+        membersCache.expiresAt = 0;
+      } catch (err) {
+        console.error("تعذر إعطاء رتبة الإدارة:", err.message);
+      }
+    }
+
+    if (item.channelId && item.messageId) {
+      try {
+        const ch = await guild.channels.fetch(item.channelId);
+        const msg = await ch.messages.fetch(item.messageId);
+        await msg.edit({
+          embeds: [
+            {
+              title: `تقديم إداري — ${item.id}`,
+              description: `**السبب:** ${item.reason}`,
+              color: decision === "APPROVED" ? 0x22c55e : 0xef4444,
+              fields: [
+                { name: "المتقدم", value: item.applicantName, inline: true },
+                { name: "Discord ID", value: item.discordId || "-", inline: true },
+                {
+                  name: "القرار",
+                  value: decision === "APPROVED" ? "مقبول" : "مرفوض",
+                  inline: true
+                },
+                ...(item.note ? [{ name: "ملاحظة القيادة", value: item.note }] : [])
+              ],
+              timestamp: new Date().toISOString()
+            }
+          ]
+        });
+      } catch {}
+    }
+
+    savePersisted(persisted);
+    addPanelLog(req.auth.actor, "APPLICATION", decision, item.id);
+    res.json({ ok: true, item });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+/* ==================== صلاحيات الإداريين ==================== */
 app.get("/api/staff-access", requirePerm("staff_manage"), (req, res) => {
   const actionsByActor = {};
   for (const l of state.panelLogs) actionsByActor[l.actor] = (actionsByActor[l.actor] || 0) + 1;
@@ -667,6 +919,7 @@ app.delete("/api/staff-access/:id", requirePerm("staff_manage"), (req, res) => {
   res.json({ ok: true });
 });
 
+/* ==================== الأعضاء والقنوات والجدولة ==================== */
 app.post("/api/members/:id/note", requirePerm("tickets"), (req, res) => {
   state.notes[req.params.id] = req.body.note || "";
   addPanelLog(req.auth.actor, "NOTE", "حفظ ملاحظة", req.params.id);
