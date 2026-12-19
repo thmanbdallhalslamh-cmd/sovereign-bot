@@ -2,24 +2,111 @@ require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
 const { Client, GatewayIntentBits, Partials } = require("discord.js");
 
 const app = express();
-app.use(cors());
+
+const ALLOWED_ORIGINS = [
+  "https://thmanbdallhalslamh-cmd.github.io",
+  "http://localhost:3000",
+  "http://127.0.0.1:5500"
+];
+
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (!origin || ALLOWED_ORIGINS.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(null, true);
+    },
+    allowedHeaders: ["Content-Type", "x-api-key"],
+    methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"]
+  })
+);
 app.use(express.json());
 
 const startedAt = Date.now();
+const DATA_FILE = path.join(__dirname, "data.json");
+
+function loadPersisted() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
+    return {
+      welcome: {
+        enabled: false,
+        channelId: "",
+        title: "أهلاً بك",
+        message: "مرحباً {user} في {server}",
+        color: "#d9a75a",
+        ...(raw.welcome || {})
+      },
+      suggestions: {
+        enabled: true,
+        channelId: "",
+        items: Array.isArray(raw.suggestions?.items) ? raw.suggestions.items : [],
+        ...(raw.suggestions || {})
+      },
+      scheduled: Array.isArray(raw.scheduled) ? raw.scheduled : []
+    };
+  } catch {
+    return {
+      welcome: {
+        enabled: false,
+        channelId: "",
+        title: "أهلاً بك",
+        message: "مرحباً {user} في {server}",
+        color: "#d9a75a"
+      },
+      suggestions: {
+        enabled: true,
+        channelId: "",
+        items: []
+      },
+      scheduled: []
+    };
+  }
+}
+
+function savePersisted(cfg) {
+  try {
+    fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
+    fs.writeFileSync(DATA_FILE, JSON.stringify(cfg, null, 2));
+  } catch (err) {
+    console.error("تعذر حفظ data.json:", err.message);
+  }
+}
+
+let persisted = loadPersisted();
 
 const state = {
   notes: {},
   tickets: [],
   records: [],
-  scheduled: [],
+  scheduled: persisted.scheduled,
   panelLogs: [],
   discordLogs: [],
   memberEvents: [],
   staffAccess: []
 };
+
+const ALL_PERMS = [
+  "roles",
+  "timeout",
+  "ban",
+  "voice",
+  "channels",
+  "announce",
+  "tickets",
+  "records",
+  "logs",
+  "events",
+  "staff_manage",
+  "welcome",
+  "suggestions"
+];
 
 const client = new Client({
   intents: [
@@ -29,6 +116,13 @@ const client = new Client({
   ],
   partials: [Partials.GuildMember]
 });
+
+function parseHexColor(color, fallback = 0xd9a75a) {
+  if (!color) return fallback;
+  const clean = String(color).replace("#", "").trim();
+  const num = parseInt(clean, 16);
+  return Number.isNaN(num) ? fallback : num;
+}
 
 function addPanelLog(actor, type, action, details) {
   state.panelLogs.unshift({
@@ -55,23 +149,12 @@ function addEvent(type, member) {
   state.memberEvents = state.memberEvents.slice(0, 300);
 }
 
-client.on("guildMemberAdd", (m) => addEvent("JOIN", m));
-client.on("guildMemberRemove", (m) => addEvent("LEAVE", m));
-
-app.get("/health", (req, res) => {
-  const mem = process.memoryUsage();
-  res.json({
-    ok: true,
-    botTag: client.user ? client.user.tag : null,
-    uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
-    rssMb: Math.round(mem.rss / 1024 / 1024)
-  });
-});
-
-const ALL_PERMS = [
-  "roles", "timeout", "ban", "voice", "channels",
-  "announce", "tickets", "records", "logs", "events", "staff_manage"
-];
+function hasPerm(auth, perm) {
+  if (!auth) return false;
+  if (auth.isOwner) return true;
+  if (!perm) return true;
+  return Array.isArray(auth.perms) && auth.perms.includes(perm);
+}
 
 function resolveActor(req) {
   const key = req.headers["x-api-key"] || "";
@@ -93,7 +176,7 @@ function requirePerm(perm) {
   return (req, res, next) => {
     const auth = resolveActor(req);
     if (!auth) return res.status(401).json({ error: "غير مصرح — تحقق من المفتاح" });
-    if (perm && !auth.isOwner && !auth.perms.includes(perm)) {
+    if (!hasPerm(auth, perm)) {
       return res.status(403).json({ error: "لا تملك صلاحية هذا الإجراء" });
     }
     req.auth = auth;
@@ -132,6 +215,46 @@ async function getMembersCached(guild) {
   }
 }
 
+client.on("guildMemberAdd", async (m) => {
+  addEvent("JOIN", m);
+  if (persisted.welcome?.enabled && persisted.welcome.channelId) {
+    try {
+      const ch = await m.guild.channels.fetch(persisted.welcome.channelId);
+      const description = (persisted.welcome.message || "مرحباً {user} في {server}")
+        .replaceAll("{user}", `<@${m.id}>`)
+        .replaceAll("{username}", m.user?.username || m.id)
+        .replaceAll("{server}", m.guild.name)
+        .replaceAll("{count}", String(m.guild.memberCount || ""));
+
+      await ch.send({
+        embeds: [
+          {
+            title: persisted.welcome.title || "عضو جديد",
+            description,
+            color: parseHexColor(persisted.welcome.color, 0xd9a75a),
+            thumbnail: m.user?.displayAvatarURL?.() ? { url: m.user.displayAvatarURL() } : undefined,
+            timestamp: new Date().toISOString()
+          }
+        ]
+      });
+    } catch (err) {
+      console.error("فشل إرسال رسالة الترحيب:", err.message);
+    }
+  }
+});
+
+client.on("guildMemberRemove", (m) => addEvent("LEAVE", m));
+
+app.get("/health", (req, res) => {
+  const mem = process.memoryUsage();
+  res.json({
+    ok: true,
+    botTag: client.user ? client.user.tag : null,
+    uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+    rssMb: Math.round(mem.rss / 1024 / 1024)
+  });
+});
+
 app.get("/api/me", (req, res) => {
   res.json({
     actor: req.auth.actor,
@@ -150,7 +273,6 @@ app.get("/api/directory", async (req, res) => {
 
     const allMembers = [];
     const bots = [];
-    const timeouts = [];
     const staff = [];
 
     for (const m of membersMap.values()) {
@@ -161,13 +283,18 @@ app.get("/api/directory", async (req, res) => {
         bot: m.user.bot,
         note: state.notes[m.id] || "",
         timeoutUntil: m.communicationDisabledUntil ? m.communicationDisabledUntil.toISOString() : null,
-        roles: m.roles.cache.filter((r) => r.name !== "@everyone").map((r) => ({ id: r.id, name: r.name }))
+        roles: m.roles.cache
+          .filter((r) => r.name !== "@everyone")
+          .map((r) => ({ id: r.id, name: r.name }))
       };
       if (m.user.bot) bots.push(u);
       else {
         allMembers.push(u);
-        if (u.timeoutUntil) timeouts.push(u);
-        if (m.permissions.has("ManageRoles") || m.permissions.has("ModerateMembers") || m.permissions.has("Administrator")) {
+        if (
+          m.permissions.has("ManageRoles") ||
+          m.permissions.has("ModerateMembers") ||
+          m.permissions.has("Administrator")
+        ) {
           staff.push(u);
         }
       }
@@ -184,19 +311,33 @@ app.get("/api/overview", async (req, res) => {
     const guild = await getGuild();
     const membersMap = await getMembersCached(guild);
     let bansCount = 0;
-    try { bansCount = (await guild.bans.fetch()).size; } catch {}
+    try {
+      bansCount = (await guild.bans.fetch()).size;
+    } catch {}
 
     const now = Date.now();
     const h24 = 86400000;
-    const joins24h = state.memberEvents.filter((e) => e.type === "JOIN" && now - Date.parse(e.time) < h24).length;
-    const leaves24h = state.memberEvents.filter((e) => e.type === "LEAVE" && now - Date.parse(e.time) < h24).length;
+    const joins24h = state.memberEvents.filter(
+      (e) => e.type === "JOIN" && now - Date.parse(e.time) < h24
+    ).length;
+    const leaves24h = state.memberEvents.filter(
+      (e) => e.type === "LEAVE" && now - Date.parse(e.time) < h24
+    ).length;
 
     let staffCount = 0;
     let timeoutsCount = 0;
     for (const m of membersMap.values()) {
       if (!m.user.bot) {
-        if (m.communicationDisabledUntil && m.communicationDisabledUntil.getTime() > now) timeoutsCount++;
-        if (m.permissions.has("ManageRoles") || m.permissions.has("ModerateMembers") || m.permissions.has("Administrator")) staffCount++;
+        if (m.communicationDisabledUntil && m.communicationDisabledUntil.getTime() > now) {
+          timeoutsCount++;
+        }
+        if (
+          m.permissions.has("ManageRoles") ||
+          m.permissions.has("ModerateMembers") ||
+          m.permissions.has("Administrator")
+        ) {
+          staffCount++;
+        }
       }
     }
 
@@ -208,7 +349,8 @@ app.get("/api/overview", async (req, res) => {
       timeoutsCount,
       joins24h,
       leaves24h,
-      openTickets: state.tickets.filter((t) => t.status !== "CLOSED").length
+      openTickets: state.tickets.filter((t) => t.status !== "CLOSED").length,
+      suggestionsCount: persisted.suggestions.items.length
     });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -220,9 +362,15 @@ app.get("/api/bans", requirePerm("ban"), async (req, res) => {
     const guild = await getGuild();
     const list = await guild.bans.fetch();
     res.json({
-      bans: list.map((b) => ({ id: b.user.id, username: b.user.username, reason: b.reason || "-" }))
+      bans: list.map((b) => ({
+        id: b.user.id,
+        username: b.user.username,
+        reason: b.reason || "-"
+      }))
     });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 app.get("/api/channels", requirePerm("channels"), async (req, res) => {
@@ -235,14 +383,182 @@ app.get("/api/channels", requirePerm("channels"), async (req, res) => {
       .filter((c) => c.isVoiceBased())
       .map((c) => ({ id: c.id, name: c.name }));
     res.json({ textChannels, voiceChannels });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
-app.get("/api/templates", requirePerm("announce"), (req, res) => res.json({ scheduled: state.scheduled }));
-app.get("/api/tickets", requirePerm("tickets"), (req, res) => res.json({ tickets: state.tickets }));
-app.get("/api/records", requirePerm("records"), (req, res) => res.json({ records: state.records }));
+app.get("/api/templates", requirePerm("announce"), (req, res) =>
+  res.json({ scheduled: state.scheduled })
+);
+
+app.get("/api/tickets", requirePerm("tickets"), (req, res) =>
+  res.json({ tickets: state.tickets })
+);
+
+app.get("/api/records", requirePerm("records"), (req, res) =>
+  res.json({ records: state.records })
+);
+
 app.get("/api/logs", requirePerm("logs"), (req, res) => {
-  res.json({ panelLogs: state.panelLogs, discordLogs: state.discordLogs, memberEvents: state.memberEvents });
+  res.json({
+    panelLogs: state.panelLogs,
+    discordLogs: state.discordLogs,
+    memberEvents: state.memberEvents
+  });
+});
+
+app.get("/api/welcome", requirePerm("welcome"), (req, res) => {
+  res.json({ welcome: persisted.welcome });
+});
+
+app.post("/api/welcome", requirePerm("welcome"), (req, res) => {
+  persisted.welcome = {
+    ...persisted.welcome,
+    enabled: req.body.enabled !== undefined ? Boolean(req.body.enabled) : persisted.welcome.enabled,
+    channelId: req.body.channelId ?? persisted.welcome.channelId,
+    title: req.body.title ?? persisted.welcome.title,
+    message: req.body.message ?? persisted.welcome.message,
+    color: req.body.color ?? persisted.welcome.color
+  };
+  savePersisted(persisted);
+  addPanelLog(req.auth.actor, "WELCOME", "تحديث الترحيب", persisted.welcome.channelId || "-");
+  res.json({ ok: true, welcome: persisted.welcome });
+});
+
+app.post("/api/welcome/test", requirePerm("welcome"), async (req, res) => {
+  try {
+    const channelId = req.body.channelId || persisted.welcome.channelId;
+    if (!channelId) return res.status(400).json({ error: "حدد قناة الترحيب أولاً" });
+    const guild = await getGuild();
+    const ch = await guild.channels.fetch(channelId);
+    const description = (persisted.welcome.message || "مرحباً {user} في {server}")
+      .replaceAll("{user}", `<@${client.user.id}>`)
+      .replaceAll("{username}", client.user.username)
+      .replaceAll("{server}", guild.name)
+      .replaceAll("{count}", String(guild.memberCount || ""));
+
+    await ch.send({
+      embeds: [
+        {
+          title: persisted.welcome.title || "اختبار الترحيب",
+          description,
+          color: parseHexColor(persisted.welcome.color, 0xd9a75a),
+          timestamp: new Date().toISOString()
+        }
+      ]
+    });
+    addPanelLog(req.auth.actor, "WELCOME", "اختبار ترحيب", channelId);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.get("/api/suggestions", requirePerm("suggestions"), (req, res) => {
+  res.json({
+    config: {
+      enabled: persisted.suggestions.enabled,
+      channelId: persisted.suggestions.channelId
+    },
+    items: persisted.suggestions.items || []
+  });
+});
+
+app.post("/api/suggestions/config", requirePerm("suggestions"), (req, res) => {
+  persisted.suggestions.enabled =
+    req.body.enabled !== undefined ? Boolean(req.body.enabled) : persisted.suggestions.enabled;
+  if (req.body.channelId !== undefined) {
+    persisted.suggestions.channelId = req.body.channelId;
+  }
+  savePersisted(persisted);
+  addPanelLog(req.auth.actor, "SUGGESTIONS", "تحديث إعدادات الاقتراحات", persisted.suggestions.channelId || "-");
+  res.json({ ok: true, config: persisted.suggestions });
+});
+
+app.post("/api/suggestions", requirePerm("suggestions"), async (req, res) => {
+  try {
+    const { title, description, author, channelId } = req.body;
+    const targetChannel = channelId || persisted.suggestions.channelId;
+
+    const item = {
+      id: `S-${persisted.suggestions.items.length + 1}`,
+      title: title || "اقتراح جديد",
+      description: description || "",
+      by: author || req.auth.actor,
+      status: "PENDING",
+      channelId: targetChannel || null,
+      messageId: null,
+      createdAt: new Date().toISOString()
+    };
+
+    if (targetChannel) {
+      const guild = await getGuild();
+      const ch = await guild.channels.fetch(targetChannel);
+      const msg = await ch.send({
+        embeds: [
+          {
+            title: `${item.id} — ${item.title}`,
+            description: item.description || "-",
+            color: 0x3b82f6,
+            fields: [
+              { name: "المقترح", value: item.by, inline: true },
+              { name: "الحالة", value: "قيد المراجعة", inline: true }
+            ],
+            timestamp: item.createdAt
+          }
+        ]
+      });
+      item.messageId = msg.id;
+    }
+
+    persisted.suggestions.items.unshift(item);
+    savePersisted(persisted);
+    addPanelLog(req.auth.actor, "SUGGESTION", "إرسال اقتراح", item.id);
+    res.json({ ok: true, item });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post("/api/suggestions/:id/status", requirePerm("suggestions"), async (req, res) => {
+  const item = persisted.suggestions.items.find((x) => x.id === req.params.id);
+  if (!item) return res.status(404).json({ error: "الاقتراح غير موجود" });
+
+  const status = req.body.status === "APPROVED" ? "APPROVED" : "REJECTED";
+  item.status = status;
+  item.note = req.body.note || "";
+
+  if (item.channelId && item.messageId) {
+    try {
+      const guild = await getGuild();
+      const ch = await guild.channels.fetch(item.channelId);
+      const msg = await ch.messages.fetch(item.messageId);
+      await msg.edit({
+        embeds: [
+          {
+            title: `${item.id} — ${item.title}`,
+            description: item.description || "-",
+            color: status === "APPROVED" ? 0x22c55e : 0xef4444,
+            fields: [
+              { name: "المقترح", value: item.by, inline: true },
+              {
+                name: "الحالة",
+                value: status === "APPROVED" ? "تم القبول" : "مرفوض",
+                inline: true
+              },
+              ...(item.note ? [{ name: "ملاحظة الإدارة", value: item.note }] : [])
+            ],
+            timestamp: new Date().toISOString()
+          }
+        ]
+      });
+    } catch {}
+  }
+
+  savePersisted(persisted);
+  addPanelLog(req.auth.actor, "SUGGESTION", status, item.id);
+  res.json({ ok: true, item });
 });
 
 app.get("/api/staff-access", requirePerm("staff_manage"), (req, res) => {
@@ -257,13 +573,14 @@ app.get("/api/staff-access", requirePerm("staff_manage"), (req, res) => {
 app.post("/api/staff-access", requirePerm("staff_manage"), (req, res) => {
   const { name, discordId, roleTitle, customKey, perms } = req.body;
   const generatedKey = (customKey && customKey.trim()) || crypto.randomBytes(12).toString("hex");
+  const validPerms = Array.isArray(perms) ? perms.filter((p) => ALL_PERMS.includes(p)) : [];
   const item = {
     id: crypto.randomUUID().slice(0, 8),
     name: name || "إداري",
     discordId: discordId || "",
     roleTitle: roleTitle || "إداري",
     key: generatedKey,
-    perms: Array.isArray(perms) ? perms : [],
+    perms: validPerms,
     active: true
   };
   state.staffAccess.push(item);
@@ -275,7 +592,9 @@ app.post("/api/staff-access/:id/perms", requirePerm("staff_manage"), (req, res) 
   const s = state.staffAccess.find((x) => x.id === req.params.id);
   if (!s) return res.status(404).json({ error: "غير موجود" });
   s.active = Boolean(req.body.active);
-  if (Array.isArray(req.body.perms)) s.perms = req.body.perms;
+  if (Array.isArray(req.body.perms)) {
+    s.perms = req.body.perms.filter((p) => ALL_PERMS.includes(p));
+  }
   addPanelLog(req.auth.actor, "STAFF", "تحديث صلاحيات", s.name);
   res.json({ ok: true });
 });
@@ -301,7 +620,9 @@ app.post("/api/members/:id/role", requirePerm("roles"), async (req, res) => {
     membersCache.expiresAt = 0;
     addPanelLog(req.auth.actor, "ROLE", req.body.action || "add", `${m.id} -> ${req.body.roleId}`);
     res.json({ ok: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 app.post("/api/members/:id/timeout", requirePerm("timeout"), async (req, res) => {
@@ -309,11 +630,13 @@ app.post("/api/members/:id/timeout", requirePerm("timeout"), async (req, res) =>
     const guild = await getGuild();
     const m = await guild.members.fetch(req.params.id);
     const mins = Number(req.body.minutes || 0);
-    await m.timeout(mins > 0 ? mins * 60000 : null, req.body.reason || "من Sovereign Panel");
+    await m.timeout(mins > 0 ? mins * 60000 : null, req.body.reason || "من OutlOST Panel");
     membersCache.expiresAt = 0;
     addPanelLog(req.auth.actor, "TIMEOUT", `${mins}m`, m.id);
     res.json({ ok: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 app.post("/api/members/:id/voice", requirePerm("voice"), async (req, res) => {
@@ -323,26 +646,32 @@ app.post("/api/members/:id/voice", requirePerm("voice"), async (req, res) => {
     await m.voice.setChannel(req.body.channelId);
     addPanelLog(req.auth.actor, "VOICE", "نقل صوتي", `${m.id} -> ${req.body.channelId}`);
     res.json({ ok: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 app.post("/api/members/:id/ban", requirePerm("ban"), async (req, res) => {
   try {
     const guild = await getGuild();
-    await guild.members.ban(req.params.id, { reason: req.body.reason || "حظر من Sovereign Panel" });
+    await guild.members.ban(req.params.id, { reason: req.body.reason || "حظر من OutlOST Panel" });
     membersCache.expiresAt = 0;
     addPanelLog(req.auth.actor, "BAN", "حظر", req.params.id);
     res.json({ ok: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 app.post("/api/bans/:id/unban", requirePerm("ban"), async (req, res) => {
   try {
     const guild = await getGuild();
-    await guild.members.unban(req.params.id, req.body.reason || "فك حظر من Sovereign Panel");
+    await guild.members.unban(req.params.id, req.body.reason || "فك حظر من OutlOST Panel");
     addPanelLog(req.auth.actor, "UNBAN", "فك حظر", req.params.id);
     res.json({ ok: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 app.post("/api/members/bulk", async (req, res) => {
@@ -352,25 +681,35 @@ app.post("/api/members/bulk", async (req, res) => {
     for (const id of ids) {
       const m = await guild.members.fetch(id).catch(() => null);
       if (!m) continue;
-      if (action === "role_add" && req.auth.perms.includes("roles")) await m.roles.add(roleId);
-      if (action === "role_remove" && req.auth.perms.includes("roles")) await m.roles.remove(roleId);
-      if (action === "timeout" && req.auth.perms.includes("timeout")) await m.timeout(10 * 60000, "Bulk");
-      if (action === "clear_timeout" && req.auth.perms.includes("timeout")) await m.timeout(null, "Bulk clear");
+      if (action === "role_add" && hasPerm(req.auth, "roles")) await m.roles.add(roleId);
+      if (action === "role_remove" && hasPerm(req.auth, "roles")) await m.roles.remove(roleId);
+      if (action === "timeout" && hasPerm(req.auth, "timeout")) {
+        await m.timeout(10 * 60000, "Bulk");
+      }
+      if (action === "clear_timeout" && hasPerm(req.auth, "timeout")) {
+        await m.timeout(null, "Bulk clear");
+      }
     }
     membersCache.expiresAt = 0;
     addPanelLog(req.auth.actor, "BULK", action, `${ids.length} عضو`);
     res.json({ ok: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 app.post("/api/channels/:id/lock", requirePerm("channels"), async (req, res) => {
   try {
     const guild = await getGuild();
     const ch = await guild.channels.fetch(req.params.id);
-    await ch.permissionOverwrites.edit(guild.roles.everyone, { SendMessages: req.body.locked ? false : null });
+    await ch.permissionOverwrites.edit(guild.roles.everyone, {
+      SendMessages: req.body.locked ? false : null
+    });
     addPanelLog(req.auth.actor, "CHANNEL", req.body.locked ? "قفل" : "فتح", ch.id);
     res.json({ ok: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 app.post("/api/channels/:id/slowmode", requirePerm("channels"), async (req, res) => {
@@ -380,7 +719,9 @@ app.post("/api/channels/:id/slowmode", requirePerm("channels"), async (req, res)
     await ch.setRateLimitPerUser(Number(req.body.seconds || 0));
     addPanelLog(req.auth.actor, "SLOWMODE", `${req.body.seconds}s`, ch.id);
     res.json({ ok: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 app.post("/api/announce", requirePerm("announce"), async (req, res) => {
@@ -388,26 +729,77 @@ app.post("/api/announce", requirePerm("announce"), async (req, res) => {
     const guild = await getGuild();
     const ch = await guild.channels.fetch(req.body.channelId);
     await ch.send({
-      embeds: [{
-        title: req.body.title || undefined,
-        description: req.body.description || "",
-        color: req.body.color ? parseInt(String(req.body.color).replace("#", ""), 16) : 0xd9a75a,
-        timestamp: new Date().toISOString()
-      }]
+      embeds: [
+        {
+          title: req.body.title || undefined,
+          description: req.body.description || "",
+          color: parseHexColor(req.body.color, 0xd9a75a),
+          timestamp: new Date().toISOString()
+        }
+      ]
     });
     addPanelLog(req.auth.actor, "ANNOUNCE", "إرسال", ch.id);
     res.json({ ok: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 app.post("/api/schedule", requirePerm("announce"), (req, res) => {
-  state.scheduled.push({ id: crypto.randomUUID().slice(0, 8), ...req.body });
-  addPanelLog(req.auth.actor, "SCHEDULE", "جدولة", req.body.title || "");
-  res.json({ ok: true });
+  const entry = {
+    id: crypto.randomUUID().slice(0, 8),
+    channelId: req.body.channelId || "",
+    title: req.body.title || "",
+    description: req.body.description || "",
+    color: req.body.color || "#d9a75a",
+    runAt: req.body.runAt || null,
+    sent: false
+  };
+  state.scheduled.push(entry);
+  persisted.scheduled = state.scheduled;
+  savePersisted(persisted);
+  addPanelLog(req.auth.actor, "SCHEDULE", "جدولة", entry.title || entry.id);
+  res.json({ ok: true, item: entry });
 });
 
+setInterval(async () => {
+  const now = Date.now();
+  let changed = false;
+  for (const item of state.scheduled) {
+    if (item.sent || !item.runAt || !item.channelId) continue;
+    const targetTime = Date.parse(item.runAt);
+    if (!Number.isNaN(targetTime) && now >= targetTime) {
+      try {
+        const guild = await getGuild();
+        const ch = await guild.channels.fetch(item.channelId);
+        await ch.send({
+          embeds: [
+            {
+              title: item.title || undefined,
+              description: item.description || "",
+              color: parseHexColor(item.color, 0xd9a75a),
+              timestamp: new Date().toISOString()
+            }
+          ]
+        });
+        item.sent = true;
+        changed = true;
+      } catch {}
+    }
+  }
+  if (changed) {
+    persisted.scheduled = state.scheduled;
+    savePersisted(persisted);
+  }
+}, 60_000);
+
 app.post("/api/tickets", requirePerm("tickets"), (req, res) => {
-  const t = { id: `T-${state.tickets.length + 1}`, subject: req.body.subject, by: req.body.by, status: "OPEN" };
+  const t = {
+    id: `T-${state.tickets.length + 1}`,
+    subject: req.body.subject,
+    by: req.body.by,
+    status: "OPEN"
+  };
   state.tickets.unshift(t);
   addPanelLog(req.auth.actor, "TICKET", "فتح", t.id);
   res.json({ ok: true });
@@ -427,14 +819,27 @@ app.post("/api/records", requirePerm("records"), async (req, res) => {
     try {
       const guild = await getGuild();
       const ch = await guild.channels.fetch(req.body.channelId);
-      await ch.send({ content: `**${rec.type}** — ${rec.username} (${rec.userId || "-"})\n${rec.details}` });
+      await ch.send({
+        embeds: [
+          {
+            title: `سجل: ${rec.type || "إجراء"}`,
+            description: rec.details || "-",
+            color: 0xd9a75a,
+            fields: [
+              { name: "العضو", value: `${rec.username || "-"} (${rec.userId || "-"})`, inline: true },
+              { name: "بواسطة", value: req.auth.actor, inline: true }
+            ],
+            timestamp: rec.time
+          }
+        ]
+      });
     } catch {}
   }
   addPanelLog(req.auth.actor, "RECORD", rec.type, rec.username);
   res.json({ ok: true });
 });
 
-client.once("clientReady", () => {
+client.once("ready", () => {
   console.log(`البوت شغال: ${client.user.tag}`);
   const port = process.env.PORT || 3001;
   app.listen(port, () => console.log(`API شغال على المنفذ ${port}`));
