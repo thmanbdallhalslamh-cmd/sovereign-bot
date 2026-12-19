@@ -768,6 +768,9 @@ app.post("/api/applications", async (req, res) => {
     }
     const { applicantName, discordId, age, experience, reason, channelId } = req.body;
     const targetChannel = channelId || persisted.applications.channelId;
+    if (!targetChannel) {
+      return res.status(400).json({ error: "حدد قناة التقديم أولاً من الإعدادات" });
+    }
 
     const item = {
       id: `A-${persisted.applications.items.length + 1}`,
@@ -778,35 +781,33 @@ app.post("/api/applications", async (req, res) => {
       reason: reason || "-",
       status: "PENDING",
       note: "",
-      channelId: targetChannel || null,
+      channelId: targetChannel,
       messageId: null,
       createdAt: new Date().toISOString()
     };
 
-    if (targetChannel) {
-      const guild = await getGuild();
-      const ch = await guild.channels.fetch(targetChannel);
-      const msg = await ch.send({
-        embeds: [
-          {
-            title: `تقديم إداري — ${item.id}`,
-            description: `**السبب:** ${item.reason}`,
-            color: 0xd9a75a,
-            fields: [
-              { name: "المتقدم", value: item.applicantName, inline: true },
-              { name: "Discord ID", value: item.discordId || "-", inline: true },
-              { name: "العمر", value: String(item.age), inline: true },
-              { name: "الخبرة", value: item.experience, inline: false },
-              { name: "الحالة", value: "قيد المراجعة", inline: true }
-            ],
-            timestamp: item.createdAt
-          }
-        ]
-      });
-      await msg.react("✅").catch(() => {});
-      await msg.react("❌").catch(() => {});
-      item.messageId = msg.id;
-    }
+    const guild = await getGuild();
+    const ch = await guild.channels.fetch(targetChannel);
+    const msg = await ch.send({
+      embeds: [
+        {
+          title: `تقديم إداري — ${item.id}`,
+          description: `**السبب:** ${item.reason}`,
+          color: 0xd9a75a,
+          fields: [
+            { name: "المتقدم", value: item.applicantName, inline: true },
+            { name: "Discord ID", value: item.discordId || "-", inline: true },
+            { name: "العمر", value: String(item.age), inline: true },
+            { name: "الخبرة", value: item.experience, inline: false },
+            { name: "الحالة", value: "قيد المراجعة", inline: true }
+          ],
+          timestamp: item.createdAt
+        }
+      ]
+    });
+    await msg.react("✅").catch(() => {});
+    await msg.react("❌").catch(() => {});
+    item.messageId = msg.id;
 
     persisted.applications.items.unshift(item);
     savePersisted(persisted);
