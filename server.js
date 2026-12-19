@@ -112,7 +112,9 @@ const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMembers,
-    GatewayIntentBits.GuildModeration
+    GatewayIntentBits.GuildModeration,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent
   ],
   partials: [Partials.GuildMember]
 });
@@ -245,6 +247,57 @@ client.on("guildMemberAdd", async (m) => {
 
 client.on("guildMemberRemove", (m) => addEvent("LEAVE", m));
 
+client.on("messageCreate", async (msg) => {
+  try {
+    if (msg.author.bot || !msg.guild) return;
+
+    const targetChannelId = persisted.suggestions?.channelId;
+    if (!persisted.suggestions?.enabled || !targetChannelId) return;
+    if (msg.channel.id !== targetChannelId) return;
+
+    const text = (msg.content || "").trim();
+    if (!text) return;
+
+    const item = {
+      id: `S-${persisted.suggestions.items.length + 1}`,
+      title: "اقتراح جديد",
+      description: text,
+      by: `${msg.author.username} (${msg.author.id})`,
+      status: "PENDING",
+      channelId: msg.channel.id,
+      messageId: null,
+      createdAt: new Date().toISOString()
+    };
+
+    const embedMsg = await msg.channel.send({
+      embeds: [
+        {
+          title: `${item.id} — ${item.title}`,
+          description: item.description,
+          color: 0x3b82f6,
+          fields: [
+            { name: "المقترح", value: `<@${msg.author.id}>`, inline: true },
+            { name: "الحالة", value: "قيد المراجعة", inline: true }
+          ],
+          timestamp: item.createdAt
+        }
+      ]
+    });
+
+    await embedMsg.react("✅").catch(() => {});
+    await embedMsg.react("❌").catch(() => {});
+
+    item.messageId = embedMsg.id;
+    persisted.suggestions.items.unshift(item);
+    savePersisted(persisted);
+    addPanelLog(msg.author.username, "SUGGESTION", "من الروم", item.id);
+
+    await msg.delete().catch(() => {});
+  } catch (err) {
+    console.error("خطأ في تحويل رسالة الاقتراح:", err.message);
+  }
+});
+
 app.get("/health", (req, res) => {
   const mem = process.memoryUsage();
   res.json({
@@ -282,7 +335,9 @@ app.get("/api/directory", async (req, res) => {
         displayName: m.displayName,
         bot: m.user.bot,
         note: state.notes[m.id] || "",
-        timeoutUntil: m.communicationDisabledUntil ? m.communicationDisabledUntil.toISOString() : null,
+        timeoutUntil: m.communicationDisabledUntil
+          ? m.communicationDisabledUntil.toISOString()
+          : null,
         roles: m.roles.cache
           .filter((r) => r.name !== "@everyone")
           .map((r) => ({ id: r.id, name: r.name }))
@@ -472,7 +527,12 @@ app.post("/api/suggestions/config", requirePerm("suggestions"), (req, res) => {
     persisted.suggestions.channelId = req.body.channelId;
   }
   savePersisted(persisted);
-  addPanelLog(req.auth.actor, "SUGGESTIONS", "تحديث إعدادات الاقتراحات", persisted.suggestions.channelId || "-");
+  addPanelLog(
+    req.auth.actor,
+    "SUGGESTIONS",
+    "تحديث إعدادات الاقتراحات",
+    persisted.suggestions.channelId || "-"
+  );
   res.json({ ok: true, config: persisted.suggestions });
 });
 
@@ -509,6 +569,8 @@ app.post("/api/suggestions", requirePerm("suggestions"), async (req, res) => {
           }
         ]
       });
+      await msg.react("✅").catch(() => {});
+      await msg.react("❌").catch(() => {});
       item.messageId = msg.id;
     }
 
